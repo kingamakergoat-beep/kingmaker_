@@ -1,201 +1,240 @@
+"""Railway-safe Telegram toss forwarder (Telethon 1.x)."""
 import asyncio
+import html
 import logging
-import re
-import time
-from datetime import datetime
-from pathlib import Path
-
-from telethon import TelegramClient, events
-from dotenv import load_dotenv
 import os
+import re
+import sys
+import time
+from collections import OrderedDict
+from datetime import datetime, timezone
 
-# ─────────────────────────────────────────────
-# 0. Load environment variables
-# ─────────────────────────────────────────────
-load_dotenv()
+MAX_MSG_LEN = 100
+DEDUP_EXPIRY_SECS = 300
+log = logging.getLogger('toss_forwarder')
 
-API_ID       = int(os.getenv("API_ID", "0"))
-API_HASH     = os.getenv("API_HASH", "")
-PHONE        = os.getenv("PHONE", "")
-TARGET_CHAN  = os.getenv("TARGET_CHANNEL", "")
-SESSION_NAME = os.getenv("SESSION_NAME", "toss_session")
-SOURCE_CHAN  = os.getenv("SOURCE_CHANNEL", "")
-
-MAX_MSG_LEN      = 100
-DEDUP_EXPIRY_SECS = 5 * 60   # 5 minutes
-
-# ─────────────────────────────────────────────
-# 1. Logging
-# ─────────────────────────────────────────────
-LOG_DIR = Path("logs")
-LOG_DIR.mkdir(exist_ok=True)
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        logging.FileHandler(LOG_DIR / "forwarder.log", encoding="utf-8"),
-        logging.StreamHandler(),
-    ],
-)
-log = logging.getLogger(__name__)
-
-# ─────────────────────────────────────────────
-# 2. Duplicate prevention (5 minute expiry)
-#    Same team winning toss again after 5 mins
-#    will be forwarded — no permanent blocking.
-# ─────────────────────────────────────────────
-
-# key → timestamp when first seen
-_seen_keys: dict[str, float] = {}
-
-def _is_seen(key: str) -> bool:
-    ts = _seen_keys.get(key)
-    if ts is None:
-        return False
-    if time.time() - ts > DEDUP_EXPIRY_SECS:
-        del _seen_keys[key]   # expired — treat as new
-        return False
-    return True
-
-def _mark_seen(key: str) -> None:
-    _seen_keys[key] = time.time()
-
-def _toss_key(text: str) -> str | None:
-    """Team name + decision as dedup key, all emoji/punctuation stripped."""
-    clean = text.encode("ascii", "ignore").decode("ascii")
-    clean = clean.lower()
-    clean = re.sub(r"[^a-z0-9\s]", " ", clean)
-    clean = " ".join(clean.split())
-
-    match = re.search(r"^(.*?)\s+won\s+the\s+toss", clean)
-    if not match:
-        return None
-    team = re.sub(r"\s+", "", match.group(1))
-
-    decision_match = re.search(r"\b(bat|bowl|court)\b", clean)
-    if not decision_match:
-        return None
-
-    return f"{team}|{decision_match.group(1)}"
-
-# ─────────────────────────────────────────────
-# 3. Filter
-# ─────────────────────────────────────────────
 _TOSS_PHRASE = re.compile(
-    r"WON\s+THE\s+TOSS\s+(AND\s+)?(DECIDED|CHOSE|OPTED?|ELECTED|CALLED|SELECTED)\s+(TO\s+)?",
-    re.IGNORECASE
+    r'WON\s+THE\s+TOSS\s+(?:AND\s+)?(?:DECIDED|CHOSE|OPTED?|ELECTED|CALLED|SELECTED)\s+(?:TO\s+)?',
+    re.IGNORECASE,
 )
-_DECISION = re.compile(r"\b(BAT|BOWL|COURT)\b", re.IGNORECASE)
-_ENDING   = re.compile(r"[✔✅✓☑]")
+_DECISION = re.compile(r'\b(BAT|BOWL|COURT)\b', re.IGNORECASE)
+_TAGS = re.compile(r'[\U000E0000-\U000E007F]')
+_NON_TEAM = re.compile(r'[^a-z0-9]')
+_TICK_END = re.compile(r'[✔✅✓☑][✔✅✓☑\ufe0f\s]*$')
+
+
+def parse_toss(text: str, strict: bool = False):
+    """Return (dedup key, original-format HTML) or None. No network or disk I/O."""
+    if not text or len(_TAGS.sub('', text.strip())) > MAX_MSG_LEN:
+        return None
+    normal = ' '.join(text.split())
+    phrase = _TOSS_PHRASE.search(normal)
+    if not phrase or _TOSS_PHRASE.search(normal, phrase.end()):
+        return None
+    # Only the decision after the toss phrase matters, not a word in a team name.
+    decision = _DECISION.search(normal, phrase.end())
+    if not decision:
+        return None
+    team = _NON_TEAM.sub('', normal[:phrase.start()].encode('ascii', 'ignore').decode().lower())
+    if not team or (strict and not _TICK_END.search(normal)):
+        return None
+    # Preserve flags, capitalization, decision wording, and checkmarks.
+    clean = ' '.join(normal.replace('*', '').split())
+    return f'{team}|{decision.group(1).lower()}', f'<b>{html.escape(clean, quote=False)}</b>'
+
 
 def is_toss_message(text: str) -> bool:
-    if not text:
-        return False
+    return parse_toss(text) is not None
 
-    # Strip hidden unicode tag characters (subdivision flags like 🏴󠁧󠁢󠁥󠁮󠁧󠁿)
-    # before counting — Python overcounts them badly
-    visible = re.sub(r"[\U000E0000-\U000E007F]", "", text.strip())
-    if len(visible) > MAX_MSG_LEN:
-        log.debug("Blocked: too long (%d visible chars)", len(visible))
-        return False
 
-    normalised = " ".join(text.split())
+class Dedup:
+    """Reserve during send; retain successful keys for five minutes only."""
+    def __init__(self, ttl=DEDUP_EXPIRY_SECS, clock=time.monotonic):
+        self.ttl = ttl
+        self.clock = clock
+        self.recent = OrderedDict()
+        self.pending = set()
 
-    if len(_TOSS_PHRASE.findall(normalised)) > 1:
-        log.debug("Blocked: multiple toss results.")
-        return False
+    def reserve(self, key):
+        now = self.clock()
+        while self.recent:
+            oldest = next(iter(self.recent))
+            if now - self.recent[oldest] <= self.ttl:
+                break
+            self.recent.popitem(last=False)
+        if key in self.pending or key in self.recent:
+            return False
+        self.pending.add(key)
+        return True
 
-    has_phrase   = bool(_TOSS_PHRASE.search(normalised))
-    has_decision = bool(_DECISION.search(normalised))
-    has_tick     = bool(_ENDING.search(text))
-    has_first    = bool(re.search(r"\b(BAT|BOWL|COURT)\b", normalised, re.IGNORECASE))
+    def finish(self, key, success):
+        self.pending.discard(key)
+        if success:
+            self.recent[key] = self.clock()
 
-    return has_phrase and has_decision and (has_tick or has_first)
 
-# ─────────────────────────────────────────────
-# 4. Format output — bold, clean text
-# ─────────────────────────────────────────────
-def _format_output(text: str) -> str:
-    clean = text.strip().replace("*", "")
-    clean = " ".join(clean.split())
-    return f"<b>{clean}</b>"
+class Forwarder:
+    def __init__(self, client, target, dedup, strict=False, auth_errors=()):
+        self.client = client
+        self.target = target
+        self.dedup = dedup
+        self.strict = strict
+        self.auth_errors = auth_errors
+        self.auth_failure = False
 
-# ─────────────────────────────────────────────
-# 5. Client
-# ─────────────────────────────────────────────
-client = TelegramClient(SESSION_NAME, API_ID, API_HASH)
+    async def handle(self, event):
+        entered = time.perf_counter()
+        received = datetime.now(timezone.utc)
+        message = event.message
+        result = parse_toss(message.raw_text or '', self.strict)
+        if result is None:
+            return
+        key, formatted = result
+        if not self.dedup.reserve(key):
+            log.info('Duplicate skipped: %s', key)
+            return
+        success = False
+        try:
+            age_ms = None
+            if message.date:
+                published = message.date
+                if published.tzinfo is None:
+                    published = published.replace(tzinfo=timezone.utc)
+                age_ms = (received - published).total_seconds() * 1000
+            send_start = time.perf_counter()
+            filter_ms = (send_start - entered) * 1000
+            await self.client.send_message(self.target, formatted, parse_mode='html', link_preview=False)
+            send_ms = (time.perf_counter() - send_start) * 1000
+            success = True
+            log.info('SENT | source_age_ms=%s | filter_ms=%.3f | send_ms=%.1f | handler_ms=%.1f | %s',
+                     'n/a' if age_ms is None else f'{age_ms:.0f}', filter_ms, send_ms,
+                     (time.perf_counter() - entered) * 1000, formatted)
+        except self.auth_errors as exc:
+            self.auth_failure = True
+            log.error('Telegram authorization lost (%s). Generate a new session locally.', type(exc).__name__)
+            # Disconnect outside this handler: Telethon cancels handlers on disconnect.
+            asyncio.create_task(self.client.disconnect())
+        except Exception as exc:
+            # Telethon handles its own RPC retries and short flood waits. Do not
+            # blindly resend an ambiguous network failure (could duplicate a post).
+            log.error('Send failed for %s: %s', key, exc)
+        finally:
+            self.dedup.finish(key, success)
 
-# ─────────────────────────────────────────────
-# 6. Handler
-# ─────────────────────────────────────────────
-async def handle_new_message(event: events.NewMessage.Event) -> None:
-    message = event.message
-    text    = message.text or ""
 
-    log.debug("Received: %s", text[:80])
+def channel_ref(value):
+    value = value.strip()
+    return int(value) if re.fullmatch(r'-?\d+', value) else value
 
-    if not is_toss_message(text):
-        return
 
-    toss_key = _toss_key(text)
-    if not toss_key:
-        log.debug("Could not extract toss key, skipping.")
-        return
+async def resolve_channels(client, source_ref, target_ref):
+    """Resolve input peers once; a fresh StringSession may need a dialog scan."""
+    from telethon import utils
+    refs = [source_ref, target_ref]
+    resolved = [None, None]
+    for idx, ref in enumerate(refs):
+        try:
+            resolved[idx] = await client.get_input_entity(ref)
+        except ValueError:
+            pass
+    if any(peer is None for peer in resolved):
+        async for dialog in client.iter_dialogs():
+            for idx, ref in enumerate(refs):
+                if resolved[idx] is not None:
+                    continue
+                username = getattr(dialog.entity, 'username', None)
+                if (isinstance(ref, int) and dialog.id == ref) or (
+                    isinstance(ref, str) and username and ref.lstrip('@').lower() == username.lower()
+                ):
+                    resolved[idx] = dialog.input_entity
+            if all(peer is not None for peer in resolved):
+                break
+    if any(peer is None for peer in resolved):
+        missing = ', '.join(str(ref) for ref, peer in zip(refs, resolved) if peer is None)
+        raise ValueError(f'Cannot resolve {missing}. Check membership and channel ID/username.')
+    if utils.get_peer_id(resolved[0]) == utils.get_peer_id(resolved[1]):
+        raise ValueError('Source and target must be different channels.')
+    return resolved
 
-    if _is_seen(toss_key):
-        log.info("Duplicate skipped (key: %s).", toss_key)
-        return
 
-    _mark_seen(toss_key)
+def config():
+    from dotenv import load_dotenv
+    load_dotenv()
+    api_id = int(os.getenv('API_ID', '0'))
+    api_hash = os.getenv('API_HASH', '').strip()
+    session = os.getenv('TELEGRAM_SESSION', '').strip()
+    source = os.getenv('SOURCE_CHANNEL', '').strip()
+    target = os.getenv('TARGET_CHANNEL', '').strip()
+    strict = os.getenv('STRICT_TOSS_FILTER', 'false').lower() in ('1', 'true', 'yes')
+    if not all((api_id, api_hash, session, source, target)):
+        raise ValueError('Set API_ID, API_HASH, TELEGRAM_SESSION, SOURCE_CHANNEL and TARGET_CHANNEL.')
+    return api_id, api_hash, session, channel_ref(source), channel_ref(target), strict
 
-    formatted = _format_output(text)
 
+async def main():
+    from telethon import TelegramClient, events, errors
+    from telethon.sessions import StringSession
+    auth_errors = (errors.UnauthorizedError, errors.AuthKeyDuplicatedError)
     try:
-        await client.send_message(
-            entity=TARGET_CHAN,
-            message=formatted,
-            parse_mode="html",
-        )
-        log.info("✅ Sent at %s: %s", datetime.now().isoformat(timespec="seconds"), formatted)
+        api_id, api_hash, session, source_ref, target_ref, strict = config()
+        # Validate serialization without printing the session or opening a connection.
+        if StringSession(session).auth_key is None:
+            raise ValueError('Missing session authorization key')
     except Exception as exc:
-        log.error("❌ Send error: %s", exc)
-
-# ─────────────────────────────────────────────
-# 7. Main
-# ─────────────────────────────────────────────
-async def main() -> None:
-    if not all([API_ID, API_HASH, PHONE, SOURCE_CHAN, TARGET_CHAN]):
-        log.critical("Missing config. Need API_ID, API_HASH, PHONE, SOURCE_CHANNEL, TARGET_CHANNEL in .env")
+        log.critical('Configuration invalid: %s', type(exc).__name__)
+        log.critical('Check Railway variables and generate a valid TELEGRAM_SESSION locally.')
         return
 
-    log.info("🚀 Starting…")
-    log.info("Source : %s", SOURCE_CHAN)
-    log.info("Target : %s", TARGET_CHAN)
+    dedup = Dedup()
+    delay = 2
+    while True:
+        client = TelegramClient(
+            StringSession(session), api_id, api_hash,
+            auto_reconnect=True, connection_retries=5, retry_delay=1,
+            sequential_updates=False, flood_sleep_threshold=60, catch_up=False,
+        )
+        try:
+            log.info('Starting | source=%s | target=%s', source_ref, target_ref)
+            # Never call start() or request an OTP on Railway.
+            await client.connect()
+            if await client.get_me() is None:
+                log.critical('Session not authorized. Stop deployment and regenerate TELEGRAM_SESSION locally.')
+                return
+            source, target = await resolve_channels(client, source_ref, target_ref)
+            forwarder = Forwarder(client, target, dedup, strict, auth_errors)
+            client.add_event_handler(forwarder.handle, events.NewMessage(chats=[source]))
+            log.info('READY | live updates | 5-minute dedup | strict_filter=%s', strict)
+            delay = 2
+            await client.run_until_disconnected()
+            if forwarder.auth_failure:
+                return
+            log.warning('Disconnected; reconnecting.')
+        except auth_errors as exc:
+            log.critical('Session invalid (%s). Generate a new TELEGRAM_SESSION locally.', type(exc).__name__)
+            return
+        except (ValueError, errors.ChannelPrivateError, errors.UsernameInvalidError, errors.UsernameNotOccupiedError) as exc:
+            log.critical('Channel/configuration error: %s', exc)
+            return
+        except errors.FloodWaitError as exc:
+            delay = max(delay, exc.seconds)
+            log.warning('Telegram rate limit; respecting wait of %s seconds.', exc.seconds)
+        except Exception as exc:
+            log.exception('Connection/update failure: %s', exc)
+        finally:
+            try:
+                await client.disconnect()
+            except Exception as exc:
+                log.warning('Disconnect cleanup failed: %s', type(exc).__name__)
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 60)
 
-    await client.start(phone=PHONE)
-    source_entity = None
-    async for dialog in client.iter_dialogs():
-        did = str(dialog.id)
-        chan = SOURCE_CHAN.lstrip("-")
-        if did.lstrip("-") == chan or did == chan or did == chan.lstrip("100"):
-            source_entity = dialog.entity
-            break
 
-    if not source_entity:
-        log.critical("❌ Could not find source channel %s in dialogs", SOURCE_CHAN)
-        return
-
-    log.info("✅ Listening to: %s", SOURCE_CHAN)
-    await asyncio.sleep(1)
-    client.add_event_handler(
-        handle_new_message,
-        events.NewMessage(chats=[source_entity])
-    )
-
-    log.info("🟢 Ready. Dedup window: %d minutes. Waiting for toss messages…", DEDUP_EXPIRY_SECS // 60)
-    await client.run_until_disconnected()
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+if __name__ == '__main__':
+    logging.basicConfig(level=logging.INFO, stream=sys.stdout,
+                        format='%(asctime)s [%(levelname)s] %(message)s')
+    # Suppress routine update-difference messages, keep warnings and errors.
+    logging.getLogger('telethon').setLevel(logging.WARNING)
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
