@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+*.session
+*.session-*
+*.session.*
+logs/
+seen_hashes.txt
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
